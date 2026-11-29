@@ -77,7 +77,14 @@ class PRGateTests(unittest.TestCase):
             pr.update(changes)
             pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["nodes"] = nodes
             cases.append((label, pr, verdict, code))
-        for label in ["open review", "truncated reviews", "truncated checks"]:
+        for label in [
+            "open review",
+            "truncated reviews",
+            "truncated checks",
+            "truncated review requests",
+            "truncated reactions",
+            "truncated comments",
+        ]:
             pr = copy.deepcopy(base)
             contexts = pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]
             contexts["nodes"] = [check("IN_PROGRESS", None)]
@@ -85,8 +92,14 @@ class PRGateTests(unittest.TestCase):
                 pr["reviewThreads"]["nodes"] = [{"id": "T1", "isResolved": False, "isOutdated": False, "comments": {"nodes": []}}]
             elif label == "truncated reviews":
                 pr["reviewThreads"]["pageInfo"]["hasNextPage"] = True
-            else:
+            elif label == "truncated checks":
                 contexts["pageInfo"]["hasNextPage"] = True
+            elif label == "truncated review requests":
+                pr["reviewRequests"] = {"nodes": [], "pageInfo": {"hasNextPage": True}}
+            elif label == "truncated reactions":
+                pr["reactions"] = {"nodes": [], "pageInfo": {"hasNextPage": True}}
+            else:
+                pr["comments"] = {"nodes": [], "pageInfo": {"hasPreviousPage": True}}
             cases.append((label, pr, "NEEDS_WORK", 20))
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)

@@ -11,7 +11,8 @@
 #   - every review thread is resolved or outdated (none left open);
 #   - the PR is MERGEABLE (no conflict, not behind base);
 #   - no *required* human approval is still outstanding;
-#   - coverage is complete (≤100 review threads and ≤100 checks — see truncation note).
+#   - coverage is complete (≤100 review threads, checks, review requests,
+#     reactions, and comments — see truncation note).
 #
 # Usage:
 #   pr_status.sh <pr-number>                # uses the repo of the cwd
@@ -24,10 +25,11 @@
 #   0 GREEN   10 WAITING_CI   20 NEEDS_WORK   30 BLOCKED_HUMAN
 #   40 NOT_ELIGIBLE (draft/closed)   50 ERROR
 #
-# Coverage cap: the GraphQL query fetches the first 100 review threads and first
-# 100 checks (GitHub's per-page max). If a PR exceeds either, the result is
-# flagged `truncated`, a warning is emitted to stderr, and the verdict is held
-# back from GREEN — the cap is surfaced, never silent.
+# Coverage cap: the GraphQL query fetches up to 100 items per connection
+# (review threads, checks, review requests, reactions, and latest comments —
+# GitHub's per-page max). If a PR exceeds any cap, the result is flagged
+# `truncated`, a warning is emitted to stderr, and the verdict is held back
+# from GREEN — the cap is surfaced, never silent.
 set -euo pipefail
 
 die() {
@@ -64,7 +66,8 @@ query($owner:String!,$repo:String!,$pr:Int!){
       number title isDraft state
       mergeable mergeStateStatus reviewDecision
       headRefName baseRefName
-      reviewRequests(first:20){
+      reviewRequests(first:100){
+        pageInfo{ hasNextPage }
         nodes{
           requestedReviewer{
             __typename
@@ -73,12 +76,14 @@ query($owner:String!,$repo:String!,$pr:Int!){
         }
       }
       reactions(first:100){
+        pageInfo{ hasNextPage }
         nodes{
           content
           user{ login }
         }
       }
-      comments(first:100){
+      comments(last:100){
+        pageInfo{ hasPreviousPage }
         nodes{
           author{ login }
           body
@@ -116,7 +121,10 @@ result="$(echo "$raw" | jq --arg owner "$owner" --arg repo "$repo" '
   | ($pr.commits.nodes[0].commit.statusCheckRollup.contexts.nodes // []) as $ctx
   | ($pr.reviewThreads.nodes // []) as $threads
   | (($pr.reviewThreads.pageInfo.hasNextPage // false)
-     or ($pr.commits.nodes[0].commit.statusCheckRollup.contexts.pageInfo.hasNextPage // false)) as $truncated
+     or ($pr.commits.nodes[0].commit.statusCheckRollup.contexts.pageInfo.hasNextPage // false)
+     or ($pr.reviewRequests.pageInfo.hasNextPage // false)
+     or ($pr.reactions.pageInfo.hasNextPage // false)
+     or ($pr.comments.pageInfo.hasPreviousPage // false)) as $truncated
   | ($ctx | map(select(
       (.__typename=="CheckRun" and (.status=="QUEUED" or .status=="IN_PROGRESS"))
       or (.__typename=="StatusContext" and (.state=="PENDING" or .state=="EXPECTED"))
@@ -200,12 +208,9 @@ result="$(echo "$raw" | jq --arg owner "$owner" --arg repo "$repo" '
 ')" || die "could not evaluate PR state"
 printf '%s\n' "$result"
 
-# loud, not silent: if either connection hit the 100 cap, GREEN can't be trusted
-if echo "$raw" | jq -e '
-  (.data.repository.pullRequest.reviewThreads.pageInfo.hasNextPage // false)
-  or (.data.repository.pullRequest.commits.nodes[0].commit.statusCheckRollup.contexts.pageInfo.hasNextPage // false)
-' >/dev/null; then
-  echo "warning: PR has >100 review threads or >100 checks; results truncated and verdict held back from GREEN. Add pagination for full coverage." >&2
+# loud, not silent: if any connection hit the 100 cap, GREEN can't be trusted
+if printf '%s\n' "$result" | jq -e '.truncated == true' >/dev/null; then
+  echo "warning: PR exceeded the 100-item GraphQL page cap on checks, review threads, review requests, reactions, or comments; results truncated and verdict held back from GREEN. Add pagination for full coverage." >&2
 fi
 
 # Derive the exit code from the emitted verdict, never a second gate calculation.
