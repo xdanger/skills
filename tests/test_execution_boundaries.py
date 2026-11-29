@@ -98,6 +98,181 @@ class PRGateTests(unittest.TestCase):
                     self.assertEqual(result.returncode, code, result.stderr)
                     self.assertEqual(json.loads(result.stdout)["verdict"], verdict)
 
+    def test_review_bots_gate(self):
+        base = pull_request()
+        cases = [
+            (
+                "pending bot review request",
+                {
+                    "reviewRequests": {
+                        "nodes": [
+                            {
+                                "requestedReviewer": {
+                                    "__typename": "Bot",
+                                    "login": "copilot-pull-request-reviewer",
+                                }
+                            }
+                        ]
+                    }
+                },
+                [check()],
+                "WAITING_CI",
+                10,
+                ["copilot-pull-request-reviewer"],
+            ),
+            (
+                "human review request does not trigger bot wait",
+                {
+                    "reviewRequests": {
+                        "nodes": [{"requestedReviewer": {"__typename": "User"}}]
+                    }
+                },
+                [check()],
+                "GREEN",
+                0,
+                [],
+            ),
+            (
+                "codex eyes reaction",
+                {
+                    "reactions": {
+                        "nodes": [
+                            {
+                                "content": "EYES",
+                                "user": {"login": "chatgpt-codex-connector[bot]"},
+                            }
+                        ]
+                    }
+                },
+                [check()],
+                "WAITING_CI",
+                10,
+                ["chatgpt-codex-connector:eyes"],
+            ),
+            (
+                "codex code review running",
+                {
+                    "comments": {
+                        "nodes": [
+                            {
+                                "author": {"login": "chatgpt-codex-connector"},
+                                "body": (
+                                    "<!-- codex-pull-request-review-summary -->\n"
+                                    '<!-- codex-review-state:v1 {"code_review":{"status":"running"},"security_review":{"status":null}} -->'
+                                ),
+                            }
+                        ]
+                    }
+                },
+                [check()],
+                "WAITING_CI",
+                10,
+                ["chatgpt-codex-connector:code_review"],
+            ),
+            (
+                "codex security review running",
+                {
+                    "comments": {
+                        "nodes": [
+                            {
+                                "author": {"login": "chatgpt-codex-connector"},
+                                "body": (
+                                    '<!-- codex-review-state:v1 {"code_review":{"status":"completed"},"security_review":{"status":"running"}} -->'
+                                ),
+                            }
+                        ]
+                    }
+                },
+                [check()],
+                "WAITING_CI",
+                10,
+                ["chatgpt-codex-connector:security_review"],
+            ),
+            (
+                "all review bots settled",
+                {
+                    "reviewRequests": {"nodes": []},
+                    "reactions": {
+                        "nodes": [
+                            {
+                                "content": "THUMBS_UP",
+                                "user": {"login": "chatgpt-codex-connector[bot]"},
+                            }
+                        ]
+                    },
+                    "comments": {
+                        "nodes": [
+                            {
+                                "author": {"login": "chatgpt-codex-connector"},
+                                "body": (
+                                    '<!-- codex-review-state:v1 {"code_review":{"status":"completed"},"security_review":{"status":"completed"}} -->'
+                                ),
+                            }
+                        ]
+                    },
+                },
+                [check()],
+                "GREEN",
+                0,
+                [],
+            ),
+            (
+                "malformed codex state and human quote are ignored safely",
+                {
+                    "comments": {
+                        "nodes": [
+                            {
+                                "author": {"login": "chatgpt-codex-connector"},
+                                "body": "<!-- codex-review-state:v1 {not-json -->",
+                            },
+                            {
+                                "author": {"login": "octocat"},
+                                "body": '<!-- codex-review-state:v1 {"code_review":{"status":"running"}} -->',
+                            },
+                        ]
+                    }
+                },
+                [check()],
+                "GREEN",
+                0,
+                [],
+            ),
+            (
+                "failing check takes precedence over pending review bot",
+                {
+                    "reviewRequests": {
+                        "nodes": [
+                            {
+                                "requestedReviewer": {
+                                    "__typename": "Bot",
+                                    "login": "copilot-pull-request-reviewer",
+                                }
+                            }
+                        ]
+                    }
+                },
+                [check(conclusion="FAILURE")],
+                "NEEDS_WORK",
+                20,
+                ["copilot-pull-request-reviewer"],
+            ),
+        ]
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            executable(folder / "gh", f"#!{sys.executable}\nimport os\nprint(os.environ['PR_FIXTURE'])\n")
+            for label, changes, nodes, verdict, code, pending_names in cases:
+                with self.subTest(label=label):
+                    pr = copy.deepcopy(base)
+                    pr.update(changes)
+                    pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["nodes"] = nodes
+                    env = dict(os.environ, PATH=f"{folder}:{os.environ['PATH']}", PR_FIXTURE=json.dumps({"data": {"repository": {"pullRequest": pr}}}))
+                    result = subprocess.run(["bash", str(PR_SCRIPTS / "pr_status.sh"), "owner/repo", "1"], env=env, capture_output=True, text=True, timeout=5)
+                    self.assertEqual(result.returncode, code, result.stderr)
+                    payload = json.loads(result.stdout)
+                    self.assertEqual(payload["verdict"], verdict)
+                    self.assertEqual(payload["reviewBots"]["pending"], len(pending_names))
+                    self.assertEqual(payload["reviewBots"]["pending_names"], pending_names)
+
 
 class PRWaitTests(unittest.TestCase):
     def run_wait(self, status_body, budget=1, interval=10, fallback=False):
