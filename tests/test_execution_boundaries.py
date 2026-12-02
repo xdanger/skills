@@ -288,23 +288,32 @@ class PRGateTests(unittest.TestCase):
 
 
 class PRWaitTests(unittest.TestCase):
-    def run_wait(self, status_body, budget=1, interval=10, fallback=False):
+    def run_wait(self, status_body, budget=1, interval=10, fallback=False, extra_args=(), return_polls=False):
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)
             script = folder / "wait_for_settle.sh"
+            counter = folder / "counter"
             shutil.copy(PR_SCRIPTS / script.name, script)
             executable(folder / "pr_status.sh", f"#!{sys.executable}\n" + status_body)
-            env = dict(os.environ, WAIT_COUNTER=str(folder / "counter"))
+            env = dict(os.environ, WAIT_COUNTER=str(counter))
             if fallback:
                 # Exercise the portable watchdog without timeout/gtimeout.
                 binary_dir = folder / "bin"
                 binary_dir.mkdir()
-                for command in ["dirname", "mktemp", "cat", "rm", "sleep", "pkill"]:
+                commands = ["dirname", "mktemp", "cat", "rm", "sleep", "pkill"]
+                if any(arg == "--wait-for-bots" or arg == "--wait-check" or arg.startswith("--wait-check=") for arg in extra_args):
+                    commands.append("jq")
+                for command in commands:
                     (binary_dir / command).symlink_to(shutil.which(command))
                 env["PATH"] = str(binary_dir)
             started = time.monotonic()
-            result = subprocess.run([shutil.which("bash"), str(script), "--max-wait", str(budget), "--interval", str(interval), "owner/repo", "1"], env=env, capture_output=True, text=True, timeout=8)
-            return result, time.monotonic() - started
+            cmd = [shutil.which("bash"), str(script), "--max-wait", str(budget), "--interval", str(interval), *extra_args, "owner/repo", "1"]
+            result = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=10)
+            elapsed = time.monotonic() - started
+            if return_polls:
+                polls = int(counter.read_text().strip()) if counter.exists() else 0
+                return result, elapsed, polls
+            return result, elapsed
 
     def test_slow_read_is_bounded(self):
         for fallback in [False, True]:
@@ -344,6 +353,129 @@ sys.exit(10)
         self.assertEqual(result.stdout, "")
         self.assertIn("--max-wait must be >= 1", result.stderr)
         self.assertLess(elapsed, 1)
+
+    def test_wait_for_bots_waits_for_pending_bots_and_named_review_checks(self):
+        for label, first_payload, settled_payload, extra_args in [
+            (
+                "pending review bot",
+                {
+                    "verdict": "NEEDS_WORK",
+                    "blockers": ["unresolved_review_threads"],
+                    "reviewBots": {"pending": 1, "pending_names": ["chatgpt-codex-connector:security_review"]},
+                    "checks": {"pending": 1, "failing": 0, "pending_names": ["ci / test"]},
+                },
+                {
+                    "verdict": "NEEDS_WORK",
+                    "blockers": ["unresolved_review_threads"],
+                    "reviewBots": {"pending": 0, "pending_names": []},
+                    "checks": {"pending": 1, "failing": 0, "pending_names": ["ci / test"]},
+                    "poll": 2,
+                },
+                ("--wait-for-bots",),
+            ),
+            (
+                "named review check ignores unrelated pending CI",
+                {
+                    "verdict": "NEEDS_WORK",
+                    "blockers": ["unresolved_review_threads"],
+                    "reviewBots": {"pending": 0, "pending_names": []},
+                    "checks": {"pending": 2, "failing": 0, "pending_names": ["Greptile Review", "ci / e2e"]},
+                },
+                {
+                    "verdict": "NEEDS_WORK",
+                    "blockers": ["unresolved_review_threads"],
+                    "reviewBots": {"pending": 0, "pending_names": []},
+                    "checks": {"pending": 1, "failing": 0, "pending_names": ["ci / e2e"]},
+                    "poll": 2,
+                },
+                ("--wait-for-bots", "--wait-check", "Greptile Review"),
+            ),
+        ]:
+            body = f"""import json, os, pathlib, sys
+p = pathlib.Path(os.environ['WAIT_COUNTER'])
+n = int(p.read_text()) + 1 if p.exists() else 1
+p.write_text(str(n))
+payload = {first_payload!r} if n == 1 else {settled_payload!r}
+print(json.dumps(payload))
+sys.exit(20)
+"""
+            for fallback in [False, True]:
+                with self.subTest(label=label, fallback=fallback):
+                    # Default mode returns immediately on poll 1.
+                    result, _, polls = self.run_wait(body, budget=6, interval=1, fallback=fallback, return_polls=True)
+                    self.assertEqual(result.returncode, 20, result.stderr)
+                    self.assertEqual(polls, 1)
+                    self.assertNotIn("poll", json.loads(result.stdout))
+
+                    # Review-round mode waits for poll 2 when bots/named review checks settle
+                    # even while an unrelated CI check remains pending.
+                    result, _, polls = self.run_wait(body, budget=6, interval=1, fallback=fallback, extra_args=extra_args, return_polls=True)
+                    self.assertEqual(result.returncode, 20, result.stderr)
+                    self.assertEqual(polls, 2)
+                    self.assertEqual(json.loads(result.stdout).get("poll"), 2)
+
+    def test_wait_for_bots_returns_immediately_on_hard_blockers_or_unrelated_checks(self):
+        for label, blockers, pending_bots, pending_checks, extra_args in [
+            ("ci failing", ["ci_failing", "unresolved_review_threads"], ["copilot-pull-request-reviewer"], ["ci / test"], ("--wait-for-bots",)),
+            ("merge conflict", ["merge_conflict", "unresolved_review_threads"], ["copilot-pull-request-reviewer"], ["ci / test"], ("--wait-for-bots",)),
+            ("coverage truncated", ["coverage_truncated", "unresolved_review_threads"], ["copilot-pull-request-reviewer"], ["ci / test"], ("--wait-for-bots",)),
+            ("behind base without threads", ["branch_behind_base"], ["copilot-pull-request-reviewer"], ["ci / test"], ("--wait-for-bots",)),
+            ("unrelated pending CI only", ["unresolved_review_threads"], [], ["ci / e2e"], ("--wait-for-bots", "--wait-check", "Greptile Review")),
+        ]:
+            payload = {
+                "verdict": "NEEDS_WORK",
+                "blockers": blockers,
+                "reviewBots": {"pending": len(pending_bots), "pending_names": pending_bots},
+                "checks": {
+                    "pending": len(pending_checks),
+                    "failing": 1 if "ci_failing" in blockers else 0,
+                    "pending_names": pending_checks,
+                },
+            }
+            body = f"""import json, os, pathlib, sys
+p = pathlib.Path(os.environ['WAIT_COUNTER'])
+n = int(p.read_text()) + 1 if p.exists() else 1
+p.write_text(str(n))
+print(json.dumps({payload!r}))
+sys.exit(20)
+"""
+            with self.subTest(label=label):
+                result, _, polls = self.run_wait(body, budget=6, interval=2, extra_args=extra_args, return_polls=True)
+                self.assertEqual(result.returncode, 20, result.stderr)
+                self.assertEqual(polls, 1)
+                self.assertEqual(json.loads(result.stdout)["blockers"], blockers)
+
+    def test_wait_for_bots_interrupts_on_mid_wait_ci_failure_and_exhausts_budget(self):
+        first = {
+            "verdict": "NEEDS_WORK",
+            "blockers": ["unresolved_review_threads"],
+            "reviewBots": {"pending": 1, "pending_names": ["chatgpt-codex-connector:security_review"]},
+            "checks": {"pending": 1, "failing": 0, "pending_names": ["ci / test"]},
+        }
+        second = {
+            "verdict": "NEEDS_WORK",
+            "blockers": ["ci_failing", "unresolved_review_threads"],
+            "reviewBots": {"pending": 1, "pending_names": ["chatgpt-codex-connector:security_review"]},
+            "checks": {"pending": 0, "failing": 1, "pending_names": []},
+        }
+        body = f"""import json, os, pathlib, sys
+p = pathlib.Path(os.environ['WAIT_COUNTER'])
+n = int(p.read_text()) + 1 if p.exists() else 1
+p.write_text(str(n))
+print(json.dumps({first!r} if n == 1 else {second!r}))
+sys.exit(20)
+"""
+        result, _, polls = self.run_wait(body, budget=6, interval=1, extra_args=("--wait-for-bots",), return_polls=True)
+        self.assertEqual(result.returncode, 20, result.stderr)
+        self.assertEqual(polls, 2)
+        self.assertIn("ci_failing", json.loads(result.stdout)["blockers"])
+
+        # Budget exhaustion while bots remain pending exits 10 with latest snapshot.
+        always_pending = f"import json, sys\nprint(json.dumps({first!r}))\nsys.exit(20)\n"
+        result, elapsed = self.run_wait(always_pending, budget=1, interval=10, extra_args=("--wait-for-bots",))
+        self.assertEqual(result.returncode, 10, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["verdict"], "NEEDS_WORK")
+        self.assertLess(elapsed, 2.5)
 
 
 class VideoTests(unittest.TestCase):
